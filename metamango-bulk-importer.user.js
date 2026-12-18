@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MetaMango Bulk Audio Importer
 // @namespace    https://www.metamango.org/
-// @version      1.0.1
+// @version      1.0.2
 // @description  Adds a bulk M3U import panel to the MetaMango audio list.
 // @author       @iiNEYMAR (https://t.me/iiNEYMARv1)
 // @copyright    @iiNEYMAR
@@ -55,6 +55,7 @@
     maxConsecutiveFailures: 5,
     maxLogLines: 1000,
     dryRunPreviewCount: 20,
+    maxInvalidSamples: 5,
 
     panelElementId: "mm-importer-panel",
     styleElementId: "mm-importer-style",
@@ -233,6 +234,10 @@
       padding: var(--mm-spacing-medium);
     }
 
+    .mm-importer-body > * {
+      flex-shrink: 0;
+    }
+
     .mm-importer-credentials-status {
       padding: var(--mm-spacing-small) var(--mm-spacing-medium);
       border-radius: var(--mm-radius);
@@ -348,21 +353,35 @@
 
     .mm-importer-progress-text {
       font-weight: bold;
+      min-height: 1.6em;
     }
 
     .mm-importer-log {
-      height: 120px;
+      height: 220px;
+      min-height: 120px;
+      max-height: 70vh;
       overflow-y: auto;
-      padding: var(--mm-spacing-small);
+      resize: vertical;
+      padding: var(--mm-spacing-small) var(--mm-spacing-medium);
+      border: 1px solid var(--mm-color-border);
       border-radius: 6px;
       background: var(--mm-color-log-background);
       color: var(--mm-color-log-text);
-      font-family: Consolas, "Courier New", "Tajawal", monospace;
-      font-size: 12.5px;
+      font-size: 13px;
+      line-height: 1.7;
       white-space: pre-wrap;
-      word-break: break-all;
-      line-height: 1.6;
+      overflow-wrap: anywhere;
+      word-break: normal;
       scrollbar-width: thin;
+    }
+
+    .mm-importer-log-line {
+      padding: 3px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    }
+
+    .mm-importer-log-line:last-child {
+      border-bottom: none;
     }
 
     .mm-importer-log-error {
@@ -371,6 +390,26 @@
 
     .mm-importer-log-success {
       color: #86efac;
+    }
+
+    .mm-importer-log-index {
+      display: inline-block;
+      min-width: 2.4em;
+      direction: ltr;
+      unicode-bidi: isolate;
+      color: var(--mm-color-muted);
+    }
+
+    .mm-importer-log-detail {
+      direction: ltr;
+      text-align: left;
+      white-space: normal;
+      word-break: break-all;
+      color: var(--mm-color-muted);
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 11.5px;
+      line-height: 1.45;
+      margin-top: 1px;
     }
 
     .mm-importer-credit {
@@ -613,7 +652,7 @@
       }
 
       .mm-importer-log {
-        height: 100px;
+        height: 180px;
       }
 
       .mm-importer-launcher {
@@ -1046,6 +1085,11 @@
   const EXTINF_ATTRIBUTE_PATTERN = /[\w-]+=(?:"[^"]*"|'[^']*')/g;
   const TVG_NAME_PATTERN = /tvg-name=(?:"([^"]*)"|'([^']*)')/;
   const STREAM_URL_PATTERN = /^[a-z][a-z0-9+.\-]*:\/\/.+$/i;
+  // «اسم + فاصل + رابط» في سطر واحد (الفاصل: مسافة أو فاصلة أو | أو ;)
+  const INLINE_NAME_URL_PATTERN = /^(.+?)[\s,|;]+([a-z][a-z0-9+.\-]*:\/\/\S+)$/i;
+  // رابط بلا بروتوكول (مثل www.site.com/live)، لا يُعدّ اسمًا
+  const SCHEMELESS_URL_PATTERN = /^(?:www\.\S+|[^\s\/]+\.[^\s\/]+\/\S*)$/i;
+  const TRAILING_SEPARATORS_PATTERN = /[\s,|;:\-\u2013\u2014]+$/;
 
   function cleanChannelName(rawName) {
     return String(rawName || "").replace(/\s+/g, " ").trim();
@@ -1062,22 +1106,58 @@
     return cleanChannelName(displayName || attributeName);
   }
 
+  // يدعم صيغتين:
+  //  M3U:  #EXTINF:-1,الاسم   ثم سطر الرابط
+  //  TXT:  سطر الاسم           ثم سطر الرابط   (أو «الاسم,الرابط» في سطر واحد)
   function parseM3uText(playlistText) {
     const channels = [];
-    let pendingName = null;
+    const invalidSamples = [];
     let invalidLines = 0;
+    let hasPendingName = false;
+    let pendingName = "";
+    let pendingFromExtinf = false;
+    let pendingLineNumber = 0;
+
+    function rejectLine(lineNumber, text) {
+      invalidLines += 1;
+      if (invalidSamples.length < IMPORTER_CONFIG.maxInvalidSamples) {
+        invalidSamples.push({
+          line: lineNumber,
+          text: text.length > 80 ? text.slice(0, 77) + "..." : text,
+        });
+      }
+    }
+
+    function clearPendingName() {
+      hasPendingName = false;
+      pendingName = "";
+      pendingFromExtinf = false;
+    }
+
+    // اسم لم يأتِ بعده رابط: يُحتسب سطرًا غير صالح ثم يُنسى
+    function dropDanglingName() {
+      if (hasPendingName && pendingName) {
+        rejectLine(pendingLineNumber, pendingName);
+      }
+      clearPendingName();
+    }
 
     const lines = String(playlistText).replace(/^\uFEFF/, "").split(/\r?\n/);
 
-    lines.forEach(function (rawLine) {
+    lines.forEach(function (rawLine, lineIndex) {
       const line = rawLine.trim();
+      const lineNumber = lineIndex + 1;
 
       if (!line || line.indexOf("#EXTM3U") === 0) {
         return;
       }
 
       if (line.indexOf("#EXTINF") === 0) {
+        dropDanglingName();
         pendingName = parseExtinfLine(line);
+        pendingFromExtinf = true;
+        hasPendingName = true;
+        pendingLineNumber = lineNumber;
         return;
       }
 
@@ -1085,20 +1165,43 @@
         return;
       }
 
-      if (!STREAM_URL_PATTERN.test(line)) {
-        invalidLines += 1;
-        pendingName = null;
+      if (STREAM_URL_PATTERN.test(line)) {
+        channels.push({ name: cleanChannelName(pendingName) || line, url: line });
+        clearPendingName();
         return;
       }
 
-      channels.push({
-        name: cleanChannelName(pendingName) || line,
-        url: line,
-      });
-      pendingName = null;
+      const inlineMatch = line.match(INLINE_NAME_URL_PATTERN);
+      if (inlineMatch) {
+        dropDanglingName();
+        const inlineName = cleanChannelName(inlineMatch[1].replace(TRAILING_SEPARATORS_PATTERN, ""));
+        channels.push({ name: inlineName || inlineMatch[2], url: inlineMatch[2] });
+        return;
+      }
+
+      if (SCHEMELESS_URL_PATTERN.test(line)) {
+        dropDanglingName();
+        rejectLine(lineNumber, line);
+        return;
+      }
+
+      // سطر نصي عادي: هو اسم الرابط التالي (صيغة TXT)
+      if (hasPendingName && pendingFromExtinf && pendingName) {
+        rejectLine(lineNumber, line);
+        return;
+      }
+      if (hasPendingName && !pendingFromExtinf) {
+        dropDanglingName();
+      }
+      pendingName = line;
+      pendingFromExtinf = false;
+      hasPendingName = true;
+      pendingLineNumber = lineNumber;
     });
 
-    return { channels: channels, invalidLines: invalidLines };
+    dropDanglingName();
+
+    return { channels: channels, invalidLines: invalidLines, invalidSamples: invalidSamples };
   }
 
   function normalizeUrl(rawUrl) {
@@ -1106,11 +1209,18 @@
   }
 
   function decodePlaylistBytes(bytes) {
+    const view = new Uint8Array(bytes);
+    if (view.length >= 2 && view[0] === 0xff && view[1] === 0xfe) {
+      return { text: new TextDecoder("utf-16le").decode(view.subarray(2)), encoding: "utf-16le" };
+    }
+    if (view.length >= 2 && view[0] === 0xfe && view[1] === 0xff) {
+      return { text: new TextDecoder("utf-16be").decode(view.subarray(2)), encoding: "utf-16be" };
+    }
     try {
-      return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), encoding: "utf-8" };
+      return { text: new TextDecoder("utf-8", { fatal: true }).decode(view), encoding: "utf-8" };
     } catch (decodeError) {
       debugLog(decodeError);
-      return { text: new TextDecoder("windows-1256").decode(bytes), encoding: "windows-1256" };
+      return { text: new TextDecoder("windows-1256").decode(view), encoding: "windows-1256" };
     }
   }
 
@@ -1515,7 +1625,7 @@
 
         <label class="mm-importer-dropzone">
           <input type="file" accept=".m3u,.m3u8,.txt" class="mm-importer-file-input mm-importer-visually-hidden">
-          <span class="mm-importer-dropzone-title">اسحب ملف M3U هنا أو اضغط للاختيار</span>
+          <span class="mm-importer-dropzone-title">اسحب ملف M3U أو TXT هنا أو اضغط للاختيار</span>
           <span class="mm-importer-file-summary">لم يتم تحميل أي ملف.</span>
         </label>
         <div class="mm-importer-limit-note" data-state="idle">
@@ -1608,21 +1718,72 @@
     elements.delayInput.value = String(IMPORTER_CONFIG.defaultDelayMilliseconds);
     elements.delayInput.min = String(IMPORTER_CONFIG.minDelayMilliseconds);
 
-    function writeLog(message, kind) {
-      const lineElement = document.createElement("div");
-      lineElement.dir = "auto";
-      lineElement.textContent = message;
-      if (kind === "error") {
-        lineElement.className = "mm-importer-log-error";
-      } else if (kind === "success") {
-        lineElement.className = "mm-importer-log-success";
-      }
+    function appendLogLine(lineElement) {
       elements.logContainer.appendChild(lineElement);
 
       while (elements.logContainer.childNodes.length > IMPORTER_CONFIG.maxLogLines) {
         elements.logContainer.removeChild(elements.logContainer.firstChild);
       }
       elements.logContainer.scrollTop = elements.logContainer.scrollHeight;
+    }
+
+    // options.name: اسم صوتية (يُعزل اتجاهيًا)، options.reason: سبب الفشل، options.detail: سطر ثانٍ (رابط)
+    function writeLog(message, kind, options) {
+      const extras = options || {};
+      const lineElement = document.createElement("div");
+      lineElement.dir = "rtl";
+      lineElement.className = "mm-importer-log-line";
+      if (kind === "error") {
+        lineElement.classList.add("mm-importer-log-error");
+      } else if (kind === "success") {
+        lineElement.classList.add("mm-importer-log-success");
+      }
+      lineElement.appendChild(document.createTextNode(message));
+
+      if (extras.name) {
+        lineElement.appendChild(document.createTextNode(" "));
+        const nameElement = document.createElement("bdi");
+        nameElement.textContent = extras.name;
+        lineElement.appendChild(nameElement);
+      }
+      if (extras.reason) {
+        lineElement.appendChild(document.createTextNode(" | "));
+        const reasonElement = document.createElement("bdi");
+        reasonElement.textContent = extras.reason;
+        lineElement.appendChild(reasonElement);
+      }
+      if (extras.detail) {
+        const detailElement = document.createElement("div");
+        detailElement.className = "mm-importer-log-detail";
+        detailElement.dir = "ltr";
+        detailElement.textContent = extras.detail;
+        lineElement.appendChild(detailElement);
+      }
+      appendLogLine(lineElement);
+    }
+
+    // سطر معاينة: رقم + اسم، وتحتهما الرابط في سطر مستقل
+    function writeLogEntry(number, name, url) {
+      const lineElement = document.createElement("div");
+      lineElement.dir = "rtl";
+      lineElement.className = "mm-importer-log-line";
+
+      const indexElement = document.createElement("span");
+      indexElement.className = "mm-importer-log-index";
+      indexElement.textContent = number + ".";
+      lineElement.appendChild(indexElement);
+
+      const nameElement = document.createElement("bdi");
+      nameElement.textContent = name;
+      lineElement.appendChild(nameElement);
+
+      const detailElement = document.createElement("div");
+      detailElement.className = "mm-importer-log-detail";
+      detailElement.dir = "ltr";
+      detailElement.textContent = url;
+      lineElement.appendChild(detailElement);
+
+      appendLogLine(lineElement);
     }
 
     function setProgress(text, fraction) {
@@ -2049,7 +2210,7 @@
 
         let summary = "تمت قراءة " + parsed.channels.length + " صوتية من " + selectedFile.name + ".";
         if (parsed.invalidLines > 0) {
-          summary += " (تم تجاهل " + parsed.invalidLines + " سطرًا ليس رابطًا)";
+          summary += " (تم تجاهل " + parsed.invalidLines + " سطرًا غير صالح)";
         }
 
         const knownSerial = elements.serialInput.value.trim();
@@ -2061,7 +2222,13 @@
         elements.fileSummary.textContent = summary;
         writeLog("تمت قراءة " + parsed.channels.length + " صوتية من الملف (الترميز: " + decoded.encoding + ").");
         if (parsed.invalidLines > 0) {
-          writeLog("تم تجاهل " + parsed.invalidLines + " سطرًا لا يبدو رابطًا صالحًا.");
+          writeLog("تم تجاهل " + parsed.invalidLines + " سطرًا غير صالح (اسم بلا رابط أو نص غير مفهوم):");
+          parsed.invalidSamples.forEach(function (sample) {
+            writeLog("- سطر " + sample.line + ":", "error", { name: sample.text });
+          });
+          if (parsed.invalidLines > parsed.invalidSamples.length) {
+            writeLog("... و " + (parsed.invalidLines - parsed.invalidSamples.length) + " أخرى.");
+          }
         }
         if (resumeRecord && resumeRecord.added.length > 0) {
           writeLog("استئناف: يوجد سجل سابق لهذا الملف على هذا الجهاز (" + resumeRecord.added.length + " صوتية أُضيفت سابقًا). سيُكمل الاستيراد من حيث توقف.");
@@ -2211,7 +2378,7 @@
       const isDryRun = elements.dryRunCheckbox.checked;
 
       if (importerState.parsedChannels.length === 0) {
-        writeLog("اختر ملف M3U أولًا.", "error");
+        writeLog("اختر ملف M3U أو TXT أولًا.", "error");
         return;
       }
       const selectedList = selectedChannels();
@@ -2235,6 +2402,9 @@
       const signal = importerState.abortController.signal;
       setRunningState(true);
       setProgress("", 0);
+      // طيّ قائمة المراجعة (مقفلة أثناء التشغيل أصلًا) لتظهر ساحة السجل وشريط التقدم دون تمرير
+      elements.reviewDetails.open = false;
+      elements.logContainer.scrollIntoView({ block: "nearest" });
 
       try {
         if (Number.isFinite(requestedDelay) && requestedDelay < IMPORTER_CONFIG.minDelayMilliseconds) {
@@ -2297,8 +2467,11 @@
         if (isDryRun) {
           writeLog("تجربة: لم يُرسل شيء فعليًا. أول الصوتيات التي ستُضاف:");
           pendingChannels.slice(0, IMPORTER_CONFIG.dryRunPreviewCount).forEach(function (channel, index) {
-            writeLog((index + 1) + ". " + channel.name + "  ->  " + channel.url);
+            writeLogEntry(index + 1, channel.name, channel.url);
           });
+          if (pendingChannels.length > IMPORTER_CONFIG.dryRunPreviewCount) {
+            writeLog("... و " + (pendingChannels.length - IMPORTER_CONFIG.dryRunPreviewCount) + " صوتية أخرى.");
+          }
           writeLog("ألغِ تفعيل «تجربة» واضغط «بدء» لإضافتها فعليًا.", "success");
           setProgress(
             "تجربة: سيُضاف " + pendingChannels.length +
@@ -2348,15 +2521,15 @@
               writeResumeRecord(serialNumber, fingerprint, Array.from(addedUrlSet));
             }
             consecutiveFailures = 0;
-            writeLog("[تم " + (index + 1) + "/" + pendingChannels.length + "] " + channel.name, "success");
+            writeLog("[تم " + (index + 1) + "/" + pendingChannels.length + "]", "success", { name: channel.name });
           } else {
             failureCount += 1;
             importerState.failedChannels.push(channel);
             consecutiveFailures += 1;
-            writeLog(
-              "[فشل " + (index + 1) + "/" + pendingChannels.length + "] " + channel.name + " | " + result.message,
-              "error"
-            );
+            writeLog("[فشل " + (index + 1) + "/" + pendingChannels.length + "]", "error", {
+              name: channel.name,
+              reason: result.message,
+            });
           }
 
           processedCount = index + 1;
@@ -2438,7 +2611,7 @@
           if (missingChannels.length > 0) {
             writeLog("صوتيات أُبلغ بنجاحها ولم تظهر على الجهاز: " + missingChannels.length, "error");
             missingChannels.slice(0, 10).forEach(function (channel) {
-              writeLog("- " + channel.name, "error");
+              writeLog("-", "error", { name: channel.name });
             });
           }
           writeLog(
@@ -2450,10 +2623,11 @@
         writeLog("خطأ: " + (error && error.message ? error.message : error), "error");
       } finally {
         setRunningState(false);
+        elements.logContainer.scrollIntoView({ block: "nearest" });
       }
     }
 
-    writeLog("جاهز. اختر ملف M3U، أبقِ «تجربة» مفعّلة، واضغط «بدء».");
+    writeLog("جاهز. اختر ملف M3U أو TXT، أبقِ «تجربة» مفعّلة، واضغط «بدء».");
   }
 
   installNetworkHooks();
